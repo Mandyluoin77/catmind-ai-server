@@ -21,7 +21,11 @@ const ALLOWED_ORIGINS = (
   .map((o) => o.trim())
   .filter(Boolean);
 
-const MAX_TEXT_LENGTH = 4000; // max characters per request
+// Old /generate (free-text prompt from the browser) – kept only for the switch-over.
+// After the new index.html is live, set ALLOW_LEGACY_GENERATE=false in Render to close it.
+const ALLOW_LEGACY_GENERATE = process.env.ALLOW_LEGACY_GENERATE !== "false";
+
+const MAX_TEXT_LENGTH = 4000; // legacy /generate only
 const RATE_PER_MINUTE = 10; // per IP
 const RATE_PER_HOUR = 60; // per IP
 
@@ -30,11 +34,144 @@ if (!GROQ_API_KEY) {
   process.exit(1);
 }
 
+// ===== Allowed values – MUST stay in the same order as the lists in index.html =====
+const LISTS = {
+  "he": {
+    "symptoms": [
+      "הקאות",
+      "שלשול",
+      "עצירות",
+      "חוסר תיאבון",
+      "ירידה במשקל",
+      "עלייה חריגה במשקל",
+      "עייפות קיצונית",
+      "קושי בנשימה",
+      "התעטשויות תכופות",
+      "הפרשות מהאף",
+      "הפרשות מהעיניים",
+      "גירודים מרובים",
+      "נשירת שיער חריגה",
+      "פצעים בעור",
+      "נפיחות בגוף",
+      "צליעה",
+      "חוסר שימוש בארגז חול",
+      "דם בשתן",
+      "שינויים בהתנהגות",
+      "אגרסיביות פתאומית",
+      "רעידות",
+      "פרכוסים",
+      "הרעלה אפשרית",
+      "בליעת חפץ זר",
+      "חום גבוה",
+      "אובדן הכרה",
+      "שתייה מוגברת",
+      "השתנה מוגברת",
+      "כאב בעת מגע",
+      "נשימה פה פתוח",
+      "בטן נפוחה",
+      "ריח רע מהפה",
+      "חוסר שיווי משקל",
+      "שיעול"
+    ],
+    "age": [
+      "גור (עד שנה)",
+      "בוגר (1–10)",
+      "קשיש (10+)"
+    ],
+    "life": [
+      "חתול בית",
+      "חתול חוץ",
+      "בית + חוץ"
+    ],
+    "duration": [
+      "היום בלבד",
+      "2–3 ימים",
+      "שבוע ומעלה"
+    ],
+    "notSelected": "לא צוין"
+  },
+  "en": {
+    "symptoms": [
+      "Vomiting",
+      "Diarrhea",
+      "Constipation",
+      "Loss of appetite",
+      "Weight loss",
+      "Unusual weight gain",
+      "Extreme fatigue",
+      "Breathing difficulty",
+      "Frequent sneezing",
+      "Nasal discharge",
+      "Eye discharge",
+      "Excessive scratching",
+      "Abnormal hair loss",
+      "Skin wounds",
+      "Body swelling",
+      "Limping",
+      "Not using litter box",
+      "Blood in urine",
+      "Behavior changes",
+      "Sudden aggression",
+      "Tremors",
+      "Seizures",
+      "Possible poisoning",
+      "Swallowed foreign object",
+      "High fever",
+      "Loss of consciousness",
+      "Excessive drinking",
+      "Excessive urination",
+      "Pain when touched",
+      "Open-mouth breathing",
+      "Bloated belly",
+      "Bad breath",
+      "Loss of balance",
+      "Coughing"
+    ],
+    "age": [
+      "Kitten (under 1yr)",
+      "Adult (1–10)",
+      "Senior (10+)"
+    ],
+    "life": [
+      "Indoor",
+      "Outdoor",
+      "Indoor + Outdoor"
+    ],
+    "duration": [
+      "Today only",
+      "2–3 days",
+      "A week or more"
+    ],
+    "notSelected": "Not specified"
+  }
+};
+
+const PROMPTS = {
+  he: {
+    system: `אתה וטרינר מומחה לחתולים בלבד. ענה תמיד בעברית בלבד.
+You are a veterinary AI specialized ONLY in cats. Always respond in Hebrew.
+CRITICAL RULE: If symptoms include seizures, poisoning, loss of consciousness, breathing difficulty, open-mouth breathing, or swallowed foreign object — urgency level MUST be 4. No exceptions.
+CRITICAL RULE: Never return urgency level 1 when 5 or more symptoms are selected.
+Always return the urgency as a plain digit (1/2/3/4) on the line immediately after the urgency heading.`,
+    labels: { symptoms: "סימפטומים", age: "גיל", life: "סוג חיים", duration: "משך" },
+    sections:
+      "## רמת דחיפות\n[רק מספר: 1=לא דחוף / 2=בינוני / 3=דחוף / 4=חירום]\n\n## גורמים אפשריים\nרשימה של הגורמים הסבירים ביותר, מהנפוץ לנדיר.\n\n## מה לעשות כעת\nצעדים מעשיים ברורים שהבעלים יכול לעשות.\n\n## סימנים מדאיגים\nאם תראה את אלה — פנה לווטרינר מיד.",
+  },
+  en: {
+    system: `You are a veterinary AI specialized ONLY in cats. Always respond in English.
+CRITICAL RULE: If symptoms include seizures, poisoning, loss of consciousness, breathing difficulty, open-mouth breathing, or swallowed foreign object — urgency level MUST be 4. No exceptions.
+CRITICAL RULE: Never return urgency level 1 when 5 or more symptoms are selected.
+Always return the urgency as a plain digit (1/2/3/4) on the line immediately after the urgency heading.`,
+    labels: { symptoms: "Symptoms", age: "Age", life: "Lifestyle", duration: "Duration" },
+    sections:
+      "## Urgency Level\n[Number only: 1=Not urgent / 2=Moderate / 3=Urgent / 4=Emergency]\n\n## Possible Causes\nList the most likely causes, from common to rare.\n\n## What To Do Now\nClear practical steps the owner can take.\n\n## Warning Signs\nIf you see these — see a vet immediately.",
+  },
+};
+
 // ===== CORS – only our site =====
 app.use(
   cors({
     origin: (origin, callback) => {
-      // No Origin (health checks, Render, curl) – allowed for GET only, checked again below
       if (!origin || ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
       return callback(null, false);
     },
@@ -76,77 +213,135 @@ setInterval(() => {
   }
 }, 10 * 60 * 1000);
 
+function originAllowed(req) {
+  const origin = req.get("origin");
+  return !!origin && ALLOWED_ORIGINS.includes(origin);
+}
+
+function rateLimitMessage(lang) {
+  return lang === "en"
+    ? "Too many requests, please try again in a minute"
+    : "יותר מדי בקשות, נסו שוב בעוד דקה";
+}
+
+// ===== Groq call (shared) =====
+async function askGroq(systemPrompt, userContent) {
+  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userContent },
+      ],
+      temperature: 0.3,
+      max_tokens: 1024,
+    }),
+    signal: AbortSignal.timeout(30000), // do not hang forever if Groq is stuck
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    // Full details stay in the Render log only, not sent to the browser
+    console.error("Groq error:", data);
+    return { ok: false };
+  }
+  return { ok: true, text: data?.choices?.[0]?.message?.content || "" };
+}
+
+// Turn an index from the browser into the real text, or null if invalid
+function pickOne(list, idx, fallback) {
+  if (idx === undefined || idx === null || idx === -1) return fallback;
+  if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) return null;
+  return list[idx];
+}
+
 // ===== Routes =====
 app.get("/", (req, res) => {
   res.send("CATMIND AI ONLINE");
 });
 
+// New endpoint: the browser sends only choices (indexes), the prompt is built here
+app.post("/analyze", async (req, res) => {
+  try {
+    if (!originAllowed(req)) return res.status(403).json({ error: "Forbidden" });
+
+    const body = req.body || {};
+    const lang = body.lang === "en" ? "en" : "he";
+    const L = LISTS[lang];
+    const P = PROMPTS[lang];
+
+    // Symptoms: array of unique integer indexes
+    const idxs = body.symptoms;
+    if (!Array.isArray(idxs) || idxs.length === 0 || idxs.length > L.symptoms.length) {
+      return res.status(400).json({ error: lang === "en" ? "Please select symptoms" : "יש לבחור סימפטומים" });
+    }
+    const unique = [...new Set(idxs)];
+    if (!unique.every((i) => Number.isInteger(i) && i >= 0 && i < L.symptoms.length)) {
+      return res.status(400).json({ error: "Invalid input" });
+    }
+    const symptoms = unique.map((i) => L.symptoms[i]);
+
+    const age = pickOne(L.age, body.age, L.notSelected);
+    const life = pickOne(L.life, body.life, L.notSelected);
+    const duration = pickOne(L.duration, body.duration, L.notSelected);
+    if (age === null || life === null || duration === null) {
+      return res.status(400).json({ error: "Invalid input" });
+    }
+
+    if (isRateLimited(req.ip)) {
+      return res.status(429).json({ error: rateLimitMessage(lang) });
+    }
+
+    const userContent =
+      `${P.labels.symptoms}: ${symptoms.join(", ")}\n` +
+      `${P.labels.age}: ${age}\n` +
+      `${P.labels.life}: ${life}\n` +
+      `${P.labels.duration}: ${duration}\n\n` +
+      P.sections;
+
+    const out = await askGroq(P.system, userContent);
+    if (!out.ok) return res.status(502).json({ error: "Groq API error" });
+
+    res.json({ result: out.text || (lang === "en" ? "No answer found" : "לא נמצאה תשובה") });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Old endpoint – ping always works, free text only while ALLOW_LEGACY_GENERATE is on
 app.post("/generate", async (req, res) => {
   try {
-    // Block POST requests that do not come from our site
-    const origin = req.get("origin");
-    if (!origin || !ALLOWED_ORIGINS.includes(origin)) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
+    if (!originAllowed(req)) return res.status(403).json({ error: "Forbidden" });
 
     const { text } = req.body || {};
     if (!text || typeof text !== "string") {
       return res.status(400).json({ error: "Missing text" });
     }
 
-    // Wake-up ping – does not count toward the limit and does not cost tokens
     if (text === "ping") return res.json({ result: "pong" });
+
+    if (!ALLOW_LEGACY_GENERATE) {
+      return res.status(410).json({ error: "Gone" });
+    }
 
     if (text.length > MAX_TEXT_LENGTH) {
       return res.status(413).json({ error: "הטקסט ארוך מדי, נסו לקצר" });
     }
 
     if (isRateLimited(req.ip)) {
-      return res
-        .status(429)
-        .json({ error: "יותר מדי בקשות, נסו שוב בעוד דקה" });
+      return res.status(429).json({ error: rateLimitMessage("he") });
     }
 
-    const response = await fetch(
-      "https://api.groq.com/openai/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${GROQ_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: MODEL,
-          messages: [
-            {
-              role: "system",
-              content: `You are a veterinary AI specialized ONLY in cats. Always respond in Hebrew.
-CRITICAL RULE: If symptoms include seizures, poisoning, loss of consciousness, breathing difficulty, open-mouth breathing, or swallowed foreign object — urgency level MUST be 4. No exceptions.
-CRITICAL RULE: Never return urgency level 1 when 5 or more symptoms are selected.
-Always return the urgency as a plain digit (1/2/3/4) on the line immediately after the urgency heading.`,
-            },
-            {
-              role: "user",
-              content: text,
-            },
-          ],
-          temperature: 0.3,
-          max_tokens: 1024,
-        }),
-        signal: AbortSignal.timeout(30000), // do not hang forever if Groq is stuck
-      }
-    );
+    const out = await askGroq(PROMPTS.he.system, text);
+    if (!out.ok) return res.status(502).json({ error: "Groq API error" });
 
-    const data = await response.json();
-
-    if (!response.ok) {
-      // Full details stay in the Render log only, not sent to the browser
-      console.error("Groq error:", data);
-      return res.status(502).json({ error: "Groq API error" });
-    }
-
-    const output = data?.choices?.[0]?.message?.content || "לא נמצאה תשובה";
-    res.json({ result: output });
+    res.json({ result: out.text || "לא נמצאה תשובה" });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
@@ -156,4 +351,5 @@ Always return the urgency as a plain digit (1/2/3/4) on the line immediately aft
 app.listen(process.env.PORT || 10000, () => {
   console.log("CATMIND SERVER RUNNING");
   console.log("Allowed origins:", ALLOWED_ORIGINS.join(", "));
+  console.log("Legacy /generate:", ALLOW_LEGACY_GENERATE ? "ON" : "OFF");
 });
